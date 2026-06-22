@@ -4,6 +4,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
+import torch.backends.cudnn as cudnn
 
 from mvp_detector import MVP_Detector
 
@@ -148,7 +149,7 @@ def save_checkpoint(path, model, args, epoch, metrics):
     torch.save(payload, path)
 
 
-def run_epoch(model, loader, optimizer, device, args, train=True):
+def run_epoch(model, loader, optimizer, device, args, scaler=None, train=True):
     if train:
         model.train()
     else:
@@ -163,33 +164,40 @@ def run_epoch(model, loader, optimizer, device, args, train=True):
     total_steps = len(loader)
     for batch in loader:
         images, target_bbox, target_cls, pos_mask = batch
-        images = images.to(device)
-        target_bbox = target_bbox.to(device)
-        target_cls = target_cls.to(device)
-        pos_mask = pos_mask.to(device)
+        # Use non_blocking=True for faster data transfers to GPU
+        images = images.to(device, non_blocking=True)
+        target_bbox = target_bbox.to(device, non_blocking=True)
+        target_cls = target_cls.to(device, non_blocking=True)
+        pos_mask = pos_mask.to(device, non_blocking=True)
 
         if train:
             optimizer.zero_grad(set_to_none=True)
 
         with torch.set_grad_enabled(train):
-            bbox_pred, cls_pred, obj_pred = model(images)
-            loss, bbox_loss, cls_loss, obj_loss = compute_loss(
-                bbox_pred,
-                cls_pred,
-                obj_pred,
-                target_bbox,
-                target_cls,
-                pos_mask,
-                args.bbox_weight,
-                args.cls_pos_weight,
-                args.cls_neg_weight,
-                args.obj_weight,
-                args.obj_pos_weight,
-                args.obj_neg_weight,
-            )
+            if scaler is not None:
+                with torch.amp.autocast('cuda'):
+                    bbox_pred, cls_pred, obj_pred = model(images)
+                    loss, bbox_loss, cls_loss, obj_loss = compute_loss(
+                        bbox_pred, cls_pred, obj_pred, target_bbox, target_cls, pos_mask,
+                        args.bbox_weight, args.cls_pos_weight, args.cls_neg_weight,
+                        args.obj_weight, args.obj_pos_weight, args.obj_neg_weight,
+                    )
+            else:
+                bbox_pred, cls_pred, obj_pred = model(images)
+                loss, bbox_loss, cls_loss, obj_loss = compute_loss(
+                    bbox_pred, cls_pred, obj_pred, target_bbox, target_cls, pos_mask,
+                    args.bbox_weight, args.cls_pos_weight, args.cls_neg_weight,
+                    args.obj_weight, args.obj_pos_weight, args.obj_neg_weight,
+                )
+            
             if train:
-                loss.backward()
-                optimizer.step()
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
 
         loss_value = float(loss)
         bbox_value = float(bbox_loss)
@@ -271,8 +279,13 @@ def main():
             raise SystemExit("num_classes not provided and nc not found in data.yaml")
         args.num_classes = inferred
 
+    if args.device.startswith("cuda"):
+        cudnn.benchmark = True  # Speeds up training if input size is constant
+
     model = MVP_Detector(num_classes=args.num_classes).to(args.device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+
+    scaler = torch.amp.GradScaler('cuda') if args.device.startswith("cuda") else None
 
     save_dir = Path(args.save_dir) if args.save_dir else None
     if save_dir is not None:
@@ -308,10 +321,10 @@ def main():
 
     for epoch in range(1, args.epochs + 1):
         train_loss, train_bbox, train_cls, train_obj = run_epoch(
-            model, train_loader, optimizer, args.device, args, train=True
+            model, train_loader, optimizer, args.device, args, scaler=scaler, train=True
         )
         val_loss, val_bbox, val_cls, val_obj = run_epoch(
-            model, valid_loader, optimizer, args.device, args, train=False
+            model, valid_loader, optimizer, args.device, args, scaler=scaler, train=False
         )
         if save_dir is not None:
             metrics = {
